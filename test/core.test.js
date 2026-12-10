@@ -272,6 +272,102 @@ test("测速样本：默认取最高码率视频，开始播放后取正在播�
   assert.equal(Core.fileKey(router.urlFor(router.sampleRep(), "upos-sz-mirrorhwov.bilivideo.com")), "123456791-1-30080.m4s");
 });
 
+// 按 2026-12 实测的 getRoomPlayInfo 结构缩写
+function livePayload() {
+  const extra = function (cdn) { return "expires=1796899661&len=0&oi=1&pt=web&qn=250&trid=x&bmt=2&sigparams=cdn,expires,len,oi,pt,qn,trid,bmt&cdn=" + cdn + "&sign=s"; };
+  const codec = function (name, base, hosts, cdn, more) {
+    return {
+      codec_name: name, current_qn: 250, accept_qn: [400, 250], base_url: base,
+      url_info: hosts.map(function (h) { return { host: "https://" + h + ".bilivideo.com", extra: extra(cdn), stream_ttl: 0 }; }).concat(more || [])
+    };
+  };
+  const pcdn = { host: "https://xy1x2x3x4xy.mcdn.bilivideo.cn:486", extra: "os=mcdn&x=1" };
+  return {
+    code: 0,
+    data: {
+      room_id: 22563711,
+      playurl_info: {
+        playurl: {
+          stream: [
+            { protocol_name: "http_stream", format: [{ format_name: "flv", codec: [codec("avc", "/live-bvc/1/live_a_2500.flv?", ["d1--ov-gotcha07", "d1--ov-gotcha07b"], "ov-gotcha07", [pcdn])] }] },
+            {
+              protocol_name: "http_hls",
+              format: [
+                { format_name: "ts", codec: [codec("avc", "/live-bvc/2/live_a_2500.m3u8?", ["d1--ov-gotcha105", "d1--ov-gotcha105b"], "ov-gotcha10")] },
+                { format_name: "fmp4", codec: [codec("avc", "/live-bvc/3/live_a_2500/index.m3u8?", ["d1--ov-gotcha207", "d1--ov-gotcha207b"], "ov-gotcha20")] }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  };
+}
+
+test("直播：列出下发的线路，P2P/PCDN 节点不算", function () {
+  const lines = Core.liveLines(livePayload());
+  assert.deepEqual(lines.map(function (l) { return l.host + " " + Core.liveSlotOf(l); }), [
+    "d1--ov-gotcha07.bilivideo.com http_stream/flv|a",
+    "d1--ov-gotcha07b.bilivideo.com http_stream/flv|b",
+    "d1--ov-gotcha105.bilivideo.com http_hls/ts|a",
+    "d1--ov-gotcha105b.bilivideo.com http_hls/ts|b",
+    "d1--ov-gotcha207.bilivideo.com http_hls/fmp4|a",
+    "d1--ov-gotcha207b.bilivideo.com http_hls/fmp4|b"
+  ]);
+  assert.equal(lines[1].url.indexOf("https://d1--ov-gotcha07b.bilivideo.com/live-bvc/1/live_a_2500.flv?expires="), 0);
+  assert.equal(Core.liveRoomOf(livePayload()), "22563711");
+  assert.equal(Core.liveRoomOf({ roomInitRes: livePayload() }), "22563711");
+});
+
+test("直播：没固定时只去掉 PCDN，其它不动", function () {
+  const p = livePayload();
+  assert.equal(Core.rewriteLivePayload(p, null, true), true);
+  const pu = p.data.playurl_info.playurl;
+  assert.equal(pu.stream.length, 2);
+  assert.deepEqual(pu.stream[0].format[0].codec[0].url_info.map(function (u) { return u.host; }),
+    ["https://d1--ov-gotcha07.bilivideo.com", "https://d1--ov-gotcha07b.bilivideo.com"]);
+  assert.equal(Core.rewriteLivePayload(p, null, true), false);
+});
+
+test("直播：固定线路只留它那种格式，严格模式只留这一台节点", function () {
+  const lines = Core.liveLines(livePayload());
+  const target = Core.resolveLivePin(lines, "d1--ov-gotcha07b.bilivideo.com", "");
+  const strict = livePayload();
+  assert.equal(Core.rewriteLivePayload(strict, target, true), true);
+  const pu = strict.data.playurl_info.playurl;
+  assert.deepEqual(pu.stream.map(function (s) { return s.protocol_name; }), ["http_stream"]);
+  assert.deepEqual(pu.stream[0].format[0].codec[0].url_info.map(function (u) { return u.host; }), ["https://d1--ov-gotcha07b.bilivideo.com"]);
+
+  const loose = livePayload();
+  Core.rewriteLivePayload(loose, Core.resolveLivePin(lines, "d1--ov-gotcha207b.bilivideo.com", ""), false);
+  const lpu = loose.data.playurl_info.playurl;
+  assert.deepEqual(lpu.stream.map(function (s) { return s.protocol_name + ":" + s.format.map(function (f) { return f.format_name; }).join(","); }), ["http_hls:fmp4"]);
+  assert.deepEqual(lpu.stream[0].format[0].codec[0].url_info.map(function (u) { return u.host; }),
+    ["https://d1--ov-gotcha207b.bilivideo.com", "https://d1--ov-gotcha207.bilivideo.com"]);
+});
+
+test("直播：换了直播间、节点编号不同时按同类线路固定", function () {
+  const other = Core.liveLines(livePayload()).map(function (l) {
+    return Object.assign({}, l, { host: l.host.replace("gotcha07", "gotcha05") });
+  });
+  const hit = Core.resolveLivePin(other, "d1--ov-gotcha07b.bilivideo.com", "http_stream/flv|b");
+  assert.equal(hit.exact, false);
+  assert.equal(hit.line.host, "d1--ov-gotcha05b.bilivideo.com");
+  assert.equal(Core.resolveLivePin(other, "d1--ov-gotcha07b.bilivideo.com", ""), null);
+  assert.equal(Core.resolveLivePin(other, "", "http_stream/flv|b"), null);
+});
+
+test("直播：分段请求只在同一组节点之间换域名", function () {
+  const lines = Core.liveLines(livePayload());
+  const target = Core.resolveLivePin(lines, "d1--ov-gotcha207b.bilivideo.com", "");
+  const seg = "https://d1--ov-gotcha207.bilivideo.com/live-bvc/3/live_a_2500/529670481.m4s?expires=1&cdn=ov-gotcha20&sign=s";
+  assert.equal(Core.routeLive(seg, lines, target), seg.replace("gotcha207.", "gotcha207b."));
+  const flv = "https://d1--ov-gotcha07.bilivideo.com/live-bvc/1/live_a_2500.flv?cdn=ov-gotcha07";
+  assert.equal(Core.routeLive(flv, lines, target), flv);
+  assert.equal(Core.routeLive(seg, lines, null), seg);
+  assert.equal(Core.routeLive(COSOV, lines, target), COSOV);
+});
+
 test("parseColor 接受 #hex、短 hex 和 computed style 的 rgb()", function () {
   assert.equal(Core.parseColor("#FB7299"), "#fb7299");
   assert.equal(Core.parseColor("0af"), "#00aaff");

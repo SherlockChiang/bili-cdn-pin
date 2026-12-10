@@ -2,7 +2,7 @@
 // @name         Bilibili CDN Pin
 // @name:zh-CN   B站 CDN 测速与固定线路（海外加速）
 // @namespace    bili-cdn-pin
-// @version      1.0.0
+// @version      1.1.0
 // @description  For overseas viewers: speed-test Bilibili CDNs in a PiliPlus-style panel, pick one, and keep using it.
 // @description:zh-CN 海外看 B 站：在 PiliPlus 式面板里给各 CDN 测速，手动选定一条后一直固定使用，不自动换线。
 // @author       SherlockChiang
@@ -12,6 +12,7 @@
 // @downloadURL  https://raw.githubusercontent.com/SherlockChiang/bili-cdn-pin/main/bili-cdn-pin.user.js
 // @updateURL    https://raw.githubusercontent.com/SherlockChiang/bili-cdn-pin/main/bili-cdn-pin.user.js
 // @match        https://www.bilibili.com/*
+// @match        https://live.bilibili.com/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
@@ -57,6 +58,7 @@
   const DEFAULTS = Object.freeze({
     enabled: true,
     pin: "",                                       // 固定线路的域名；空 = B 站默认（只避开 P2P/PCDN）
+    pinSlot: "",                                   // 直播：固定线路的类别（格式|a/b），换直播间时用
     strict: true,                                  // 备用地址也指向固定线路，播放器无处可换
     mcdnProxy: true,                               // 换不了域名的 MCDN 地址走官方代理
     proxyHost: "proxy-tf-all-ws.bilivideo.com",
@@ -105,6 +107,7 @@
     const bvid = String(c.sampleBvid || "").trim();
     c.enabled = c.enabled !== false;
     c.pin = isValidHost(cleanHost(c.pin)) ? cleanHost(c.pin) : "";
+    c.pinSlot = c.pin && /^[a-z_]+\/[a-z0-9]+\|[ab]$/.test(String(c.pinSlot)) ? String(c.pinSlot) : "";
     c.strict = c.strict !== false;
     c.mcdnProxy = c.mcdnProxy !== false;
     c.p2pGuard = c.p2pGuard === true;
@@ -483,6 +486,180 @@
     const dash = found.dash && Number(found.dash.duration);
     const ms = Number(found.holder.timelength);
     return dash > 0 ? dash : (ms > 0 ? ms / 1000 : 0);
+  }
+
+  // ---- 直播 -----------------------------------------------------------------
+
+  // getRoomPlayInfo 的 playurl.stream[].format[].codec[] 里，每个编码列出几台节点（url_info），
+  // 地址 = host + base_url + extra。extra 的签名绑定 cdn 参数（如 cdn=ov-gotcha20），实测只有
+  // 同一组的节点（ov-gotcha207 / 207b）接受，换到别组一律 403，所以直播只能在下发的节点里选。
+  // 每种格式（FLV / HLS-TS / HLS-fMP4）各有一组节点：固定直播线路 = 固定格式 + 节点，
+  // 做法是把 playurl 里别的格式删掉，播放器就只能用这条。
+  const LIVE_KIND_NAMES = { "http_hls/fmp4": "HLS · fMP4", "http_hls/ts": "HLS · TS", "http_stream/flv": "FLV" };
+
+  function isLiveUrl(value) {
+    return typeof value === "string" && value.indexOf("/live-bvc/") !== -1;
+  }
+
+  function bareHost(value) {
+    try {
+      const s = String(value || "");
+      return new URL(s.indexOf("://") === -1 ? "https://" + s.replace(/^\/\//, "") : s).host.toLowerCase();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  // 直播的 P2P/PCDN 节点：和点播同一套信号，外加 extra 里的 os=mcdn。
+  function isSlowLiveEntry(entry) {
+    const host = bareHost(entry && entry.host);
+    if (!host) {
+      return true;
+    }
+    const name = host.replace(/:\d+$/, "");
+    return /:\d+$/.test(host) && !/:(?:80|443)$/.test(host) ||
+      MCDN_RE.test(name) || isP2pName(name) ||
+      /(?:^|[?&])os=mcdn(?:&|$)/i.test(String(entry.extra || ""));
+  }
+
+  // 找出 playurl：getRoomPlayInfo 的 data.playurl_info.playurl，以及页面初始状态
+  // __NEPTUNE_IS_MY_WAIFU__.roomInitRes 里的同一结构。
+  function findLivePlayurls(obj, depth, out, seen) {
+    if (!obj || typeof obj !== "object" || depth > 6 || seen.has(obj)) {
+      return out;
+    }
+    seen.add(obj);
+    if (Array.isArray(obj.stream) && obj.stream.some(function (s) { return s && s.protocol_name && Array.isArray(s.format); })) {
+      out.push(obj);
+      return out;
+    }
+    Object.keys(obj).forEach(function (k) { findLivePlayurls(obj[k], depth + 1, out, seen); });
+    return out;
+  }
+
+  function liveKind(stream, format) {
+    return stream.protocol_name + "/" + format.format_name;
+  }
+
+  function eachLiveCodec(pu, fn) {
+    (pu.stream || []).forEach(function (s) {
+      (s && Array.isArray(s.format) ? s.format : []).forEach(function (f) {
+        (f && Array.isArray(f.codec) ? f.codec : []).forEach(function (c) {
+          if (c && Array.isArray(c.url_info)) {
+            fn(s, f, c);
+          }
+        });
+      });
+    });
+  }
+
+  // 一个直播间下发的所有正常节点，每台节点一条线路。backup 是成对节点里带 b 的那台。
+  function liveLines(payload) {
+    const lines = [];
+    const seen = {};
+    findLivePlayurls(payload, 0, [], new WeakSet()).forEach(function (pu) {
+      eachLiveCodec(pu, function (s, f, c) {
+        c.url_info.forEach(function (u) {
+          const host = bareHost(u.host);
+          if (!host || seen[host] || isSlowLiveEntry(u)) {
+            return;
+          }
+          seen[host] = true;
+          lines.push({
+            host,
+            kind: liveKind(s, f),
+            backup: /b$/.test(host.split(".")[0]),
+            url: "https://" + host + c.base_url + u.extra,
+            codec: c.codec_name,
+            qn: c.current_qn
+          });
+        });
+      });
+    });
+    return lines;
+  }
+
+  function liveRoomOf(payload) {
+    const data = payload && (payload.data || (payload.roomInitRes && payload.roomInitRes.data));
+    return data && data.room_id ? String(data.room_id) : "";
+  }
+
+  // 「同类」= 同一种格式、成对节点里的同一台（有没有 b）。换了直播间、节点编号变了，
+  // 仍然落在你选的那一类上；这是确定的映射，不看速度。
+  function liveSlotOf(line) {
+    return line ? line.kind + "|" + (line.backup ? "b" : "a") : "";
+  }
+
+  function resolveLivePin(lines, pin, slot) {
+    if (!pin) {
+      return null;
+    }
+    const exact = lines.filter(function (l) { return l.host === pin; })[0];
+    if (exact) {
+      return { line: exact, exact: true };
+    }
+    const same = slot ? lines.filter(function (l) { return liveSlotOf(l) === slot; })[0] : null;
+    return same ? { line: same, exact: false } : null;
+  }
+
+  // 改写直播 playurl：总是去掉 P2P/PCDN 节点（除非只剩它们）；有固定线路时只留它那种格式，
+  // 严格模式下该格式只留这一台节点，否则它排第一。返回是否改动。
+  function rewriteLivePayload(payload, target, strict) {
+    let changed = false;
+    findLivePlayurls(payload, 0, [], new WeakSet()).forEach(function (pu) {
+      if (target) {
+        const kind = target.line.kind;
+        const keep = pu.stream.filter(function (s) {
+          return s && Array.isArray(s.format) && s.format.some(function (f) { return liveKind(s, f) === kind; });
+        });
+        if (keep.length) {
+          if (keep.length !== pu.stream.length) {
+            pu.stream = keep;
+            changed = true;
+          }
+          keep.forEach(function (s) {
+            const formats = s.format.filter(function (f) { return liveKind(s, f) === kind; });
+            if (formats.length !== s.format.length) {
+              s.format = formats;
+              changed = true;
+            }
+          });
+        }
+      }
+      eachLiveCodec(pu, function (s, f, c) {
+        const list = c.url_info;
+        let next = list.filter(function (u) { return !isSlowLiveEntry(u); });
+        if (!next.length) {
+          next = list.slice();
+        }
+        if (target && liveKind(s, f) === target.line.kind) {
+          const mine = next.filter(function (u) { return bareHost(u.host) === target.line.host; })[0];
+          if (mine) {
+            next = strict ? [mine] : [mine].concat(next.filter(function (u) { return u !== mine; }));
+          }
+        }
+        if (next.length !== list.length || next.some(function (u, i) { return u !== list[i]; })) {
+          c.url_info = next;
+          changed = true;
+        }
+      });
+    });
+    return changed;
+  }
+
+  // 直播分段请求：只在同一组节点之间换域名（签名才通用），别组的请求原样放行。
+  function routeLive(value, lines, target) {
+    const url = target && isLiveUrl(value) ? parseUrl(value) : null;
+    if (!url) {
+      return value;
+    }
+    const host = url.host.toLowerCase();
+    const line = lines.filter(function (l) { return l.host === host; })[0];
+    if (host === target.line.host || !line || line.kind !== target.line.kind) {
+      return value;
+    }
+    url.host = target.line.host;
+    return url.toString();
   }
 
   // ---- 路由 -----------------------------------------------------------------
@@ -873,6 +1050,14 @@
     parseColor,
     lchOf,
     schemeFrom,
+    LIVE_KIND_NAMES,
+    isLiveUrl,
+    liveLines,
+    liveRoomOf,
+    liveSlotOf,
+    resolveLivePin,
+    rewriteLivePayload,
+    routeLive,
     createRouter
   };
 });
@@ -886,7 +1071,7 @@
   }
   root.__BILI_CDN_PIN__ = true;
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
   const CONFIG_KEY = "biliCdnPin.config.v1";
   const RESULTS_KEY = "biliCdnPin.results.v1";
   const HOST_ID = "bili-cdn-pin";
@@ -904,6 +1089,10 @@
 
   let config = loadConfig();
   const router = Core.createRouter(function () { return config; });
+  // 直播间（live.bilibili.com）走另一套：线路只能在直播间下发的节点里选。
+  // 两个站的 localStorage 各自独立，所以直播的固定线路和点播的互不影响。
+  const LIVE = root.location.hostname === "live.bilibili.com";
+  const liveState = { room: "", lines: [], target: null, playing: "" };
   const playback = { samples: [] };
   const test = {
     running: false, stop: false, queue: [], index: 0, current: null,
@@ -956,13 +1145,50 @@
 
   function processPayload(obj) {
     try {
-      const n = router.rewritePayload(obj);
+      const n = LIVE ? processLive(obj) : router.rewritePayload(obj);
       scheduleRender();
       return n;
     } catch (error) {
       console.warn("[BiliCdnPin] playurl 改写失败", error);
       return 0;
     }
+  }
+
+  // 记下直播间下发的线路（同一直播间的多次 playurl 合并，新签名覆盖旧的），再按固定线路改写。
+  function processLive(obj) {
+    const fresh = Core.liveLines(obj);
+    if (!fresh.length) {
+      return 0;
+    }
+    const room = Core.liveRoomOf(obj);
+    if (room && room !== liveState.room) {
+      liveState.room = room;
+      liveState.lines = [];
+    }
+    fresh.forEach(function (line) {
+      const i = liveState.lines.map(function (l) { return l.host; }).indexOf(line.host);
+      if (i === -1) {
+        liveState.lines.push(line);
+      } else {
+        liveState.lines[i] = line;
+      }
+    });
+    refreshLiveTarget();
+    return config.enabled && Core.rewriteLivePayload(obj, liveState.target, config.strict) ? 1 : 0;
+  }
+
+  function refreshLiveTarget() {
+    liveState.target = config.enabled ? Core.resolveLivePin(liveState.lines, config.pin, config.pinSlot) : null;
+  }
+
+  function routeLiveRequest(url) {
+    const next = Core.routeLive(url, liveState.lines, liveState.target);
+    const host = Core.parseUrl(next) ? new URL(next).host.toLowerCase() : "";
+    if (host && host !== liveState.playing) {
+      liveState.playing = host;
+      scheduleRender();
+    }
+    return next;
   }
 
   function looksLikePlayurl(text) {
@@ -973,7 +1199,7 @@
   }
 
   function isPlayurlApi(url) {
-    return url.indexOf("playurl") !== -1 || url.indexOf("/playview") !== -1;
+    return url.indexOf("playurl") !== -1 || url.indexOf("/playview") !== -1 || url.indexOf("getRoomPlayInfo") !== -1;
   }
 
   function urlOf(input) {
@@ -1030,6 +1256,13 @@
       const url = urlOf(input);
       if (!config.enabled || !url) {
         return nativeFetch.apply(this, arguments);
+      }
+      // 直播的 m3u8 / m4s / flv 都走 fetch。
+      if (Core.isLiveUrl(url)) {
+        const next = routeLiveRequest(url);
+        return next === url
+          ? nativeFetch.apply(this, arguments)
+          : nativeFetch.call(this, typeof input === "string" || typeof input.href === "string" ? next : new Request(next, input), init);
       }
       if (Core.fileKey(url)) {
         const next = router.route(url);
@@ -1143,7 +1376,9 @@
       const s = typeof url === "string" ? url : urlOf(url);
       this.__bcp = null;
       if (config.enabled && s) {
-        if (Core.fileKey(s)) {
+        if (Core.isLiveUrl(s)) {
+          args[1] = routeLiveRequest(s);
+        } else if (Core.fileKey(s)) {
           args[1] = router.route(s);
           this.__bcp = { kind: "media", url: args[1] };
         } else if (isPlayurlApi(s)) {
@@ -1333,7 +1568,8 @@
         mode: "cors",
         credentials: "omit",
         cache: "no-store",
-        headers: { Range: "bytes=" + start + "-" + (start + size - 1) },
+        // start 为 null 时不带 Range：直播 FLV 是一条不断的流。
+        headers: start == null ? {} : { Range: "bytes=" + start + "-" + (start + size - 1) },
         signal: ctl ? ctl.signal : undefined
       }).then(function (response) {
         if (settled) {
@@ -1377,7 +1613,162 @@
     });
   }
 
+  // ---- 直播测速 -------------------------------------------------------------
+
+  function fetchTimed(url, timeoutMs) {
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const t0 = perfNow();
+    const timer = setTimeout(function () {
+      try { if (ctl) { ctl.abort(); } } catch (_) {}
+    }, timeoutMs);
+    return nativeFetch.call(root, url, { mode: "cors", credentials: "omit", cache: "no-store", signal: ctl ? ctl.signal : undefined })
+      .then(function (response) {
+        const head = perfNow() - t0;
+        if (!response.ok) {
+          clearTimeout(timer);
+          return { status: response.status, head };
+        }
+        return response.arrayBuffer().then(function (buf) {
+          clearTimeout(timer);
+          return { status: response.status, head, ms: perfNow() - t0, buf };
+        });
+      }, function () {
+        clearTimeout(timer);
+        const head = perfNow() - t0;
+        return { status: 0, head, timeout: head >= timeoutMs - 50 };
+      });
+  }
+
+  function failOf(r) {
+    return r.timeout ? { ok: false, error: "timeout" } : (r.status ? { ok: false, error: "http", status: r.status } : { ok: false, error: "network" });
+  }
+
+  // HLS：取 m3u8 里最新的 3 个片段逐个下载，每个片段都含首包等待，和播放器的体验一致。
+  // needMbps = 片段字节 / 片段时长，就是这路直播的码率。
+  function measureHls(line, onProgress) {
+    return fetchTimed(line.url, CONNECT_TIMEOUT_MS).then(function (index) {
+      if (!index.buf) {
+        return failOf(index);
+      }
+      const query = line.url.indexOf("?") !== -1 ? line.url.slice(line.url.indexOf("?")) : "";
+      const segments = [];
+      let duration = 0;
+      new TextDecoder().decode(index.buf).split(/\r?\n/).forEach(function (l) {
+        const m = /^#EXTINF:([\d.]+)/.exec(l);
+        if (m) {
+          duration = Number(m[1]);
+        } else if (l && l.charAt(0) !== "#") {
+          // 片段地址不带签名时沿用 m3u8 的，播放器也是这么拼的。
+          const u = new URL(l, line.url).toString();
+          segments.push({ url: u.indexOf("?") === -1 ? u + query : u, duration });
+        }
+      });
+      const pick = segments.slice(-3);
+      let bytes = 0;
+      let ms = 0;
+      let seconds = 0;
+      let i = 0;
+      function summary() {
+        return bytes > 0
+          ? { ok: true, mbps: bytes * 8 / 1000 / ms, ttfb: index.head, bytes, needMbps: seconds > 0 ? bytes * 8 / 1e6 / seconds : 0 }
+          : { ok: false, error: "short" };
+      }
+      function next() {
+        if (test.stop) {
+          return { ok: false, error: "stopped" };
+        }
+        if (i >= pick.length) {
+          return summary();
+        }
+        const seg = pick[i];
+        i += 1;
+        return fetchTimed(seg.url, 8000).then(function (r) {
+          if (!r.buf) {
+            return bytes > 0 ? summary() : failOf(r);
+          }
+          bytes += r.buf.byteLength;
+          ms += r.ms;
+          seconds += seg.duration;
+          onProgress(i / pick.length, bytes * 8 / 1000 / ms);
+          return next();
+        });
+      }
+      return next();
+    });
+  }
+
+  function measureLive(line, onProgress) {
+    if (line.kind.indexOf("http_hls") === 0) {
+      return measureHls(line, onProgress);
+    }
+    // FLV：拉 4 秒。开头会先突发一段缓存的画面，之后按直播码率走，平均下来能看出线路快慢。
+    return measure(line.url, null, 16 * 1024 * 1024, 4000, function (b, ms) {
+      onProgress(Math.min(1, ms / 4000), ms > 250 ? b * 8 / 1000 / ms : 0);
+    });
+  }
+
+  function liveLineOf(host) {
+    return liveState.lines.filter(function (l) { return l.host === host; })[0] || null;
+  }
+
+  function runLiveTest(hosts) {
+    if (test.running || !nativeFetch) {
+      return;
+    }
+    const lines = hosts.map(liveLineOf).filter(Boolean);
+    if (!lines.length) {
+      test.error = "还没拿到这个直播间的线路，等直播开始播放后再测";
+      scheduleRender();
+      return;
+    }
+    test.running = true;
+    test.stop = false;
+    test.error = "";
+    test.live = {};
+    test.queue = lines.map(function (l) { return l.host; });
+    test.index = 0;
+    test.meta = { at: Date.now(), label: "直播间 " + liveState.room, requiredMbps: 0, live: true };
+    renderFab();
+    function next() {
+      if (test.stop || test.index >= lines.length) {
+        return null;
+      }
+      const line = lines[test.index];
+      test.index += 1;
+      test.current = line.host;
+      test.live[line.host] = { frac: 0, mbps: 0 };
+      scheduleRender();
+      return measureLive(line, function (frac, mbps) {
+        test.live[line.host] = { frac, mbps };
+        scheduleRender();
+      }).then(function (r) {
+        delete test.live[line.host];
+        if (r.error !== "stopped") {
+          r.at = Date.now();
+          test.results[line.host] = r;
+          test.meta.requiredMbps = Math.max(test.meta.requiredMbps, r.needMbps || 0);
+          saveResults();
+        }
+        scheduleRender();
+        return next();
+      });
+    }
+    Promise.resolve().then(next).catch(function (error) {
+      test.error = (error && error.message) || "测速失败";
+    }).then(function () {
+      test.running = false;
+      test.current = null;
+      test.live = {};
+      scheduleRender();
+      renderFab();
+    });
+  }
+
   function runTest(hosts, includeIssued) {
+    if (LIVE) {
+      runLiveTest(hosts);
+      return;
+    }
     if (test.running || !nativeFetch || !hosts.length) {
       return;
     }
@@ -1475,11 +1866,35 @@
     if (known) {
       return known.name;
     }
+    const line = LIVE ? liveLineOf(host) : null;
+    if (line) {
+      return (Core.LIVE_KIND_NAMES[line.kind] || line.kind) + " · " + shortHost(host);
+    }
     return config.customHosts.indexOf(host) !== -1 ? "自定义 · " + shortHost(host) : shortHost(host);
   }
 
   function shortHost(host) {
-    return String(host).replace(/\.bilivideo\.com$/, "");
+    return String(host).replace(/^d1--/, "").replace(/\.bilivideo\.com$/, "");
+  }
+
+  // 直播换了格式，播放器得重新拿一次 playurl 才会用上；B 站的直播播放器有现成的 reload。
+  // 同一组节点之间换线不用重载，下一个片段请求就会改过去。
+  function reloadLivePlayer(before) {
+    const after = liveState.target ? liveState.target.line : null;
+    const playing = liveLineOf(liveState.playing);
+    if (before === (after && after.host) && after) {
+      return false;
+    }
+    if (after && playing && playing.kind === after.kind) {
+      return false;
+    }
+    try {
+      if (root.livePlayer && typeof root.livePlayer.reload === "function") {
+        root.livePlayer.reload();
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   function pinHost(host) {
@@ -1487,10 +1902,15 @@
     if (config.pin === h && config.enabled) {
       return;
     }
-    saveConfig(Object.assign({}, config, { pin: h, enabled: true }));
+    const before = liveState.target ? liveState.target.line.host : "";
+    saveConfig(Object.assign({}, config, { pin: h, pinSlot: Core.liveSlotOf(LIVE ? liveLineOf(h) : null), enabled: true }));
     router.resetPin();
+    refreshLiveTarget();
     playback.samples = [];
-    if (h) {
+    if (LIVE) {
+      const reloaded = reloadLivePlayer(before);
+      toast((h ? "已固定：" + labelOf(h) : "已改回 B 站默认线路") + (reloaded ? "，正在重新载入直播" : ""));
+    } else if (h) {
       toast("已固定：" + labelOf(h) + (isPlayerPage() ? "，接下来的分段立即走这条线路" : ""));
     } else {
       toast("已改回 B 站默认线路");
@@ -1499,9 +1919,14 @@
   }
 
   function setEnabled(on) {
+    const before = liveState.target ? liveState.target.line.host : "";
     saveConfig(Object.assign({}, config, { enabled: on }));
     router.resetPin();
-    toast(on ? "已开启" : "已关闭；当前视频刷新后完全恢复原样");
+    refreshLiveTarget();
+    if (LIVE) {
+      reloadLivePlayer(before);
+    }
+    toast(on ? "已开启" : (LIVE ? "已关闭" : "已关闭；当前视频刷新后完全恢复原样"));
     scheduleRender();
   }
 
@@ -1812,10 +2237,16 @@
     return s < 86400 ? Math.floor(s / 3600) + " 小时前" : Math.floor(s / 86400) + " 天前";
   }
 
-  // 颜色只是参考：以当前视频码率（至少按 5 Mbps 算）为基准，3 倍以上为绿、1.3 倍以上为黄。
-  function toneOf(mbps) {
+  // 颜色只是参考。点播：以当前视频码率（至少按 5 Mbps 算）为基准，3 倍以上为绿、1.3 倍以上为黄。
+  // 直播：片段要在它自己的时长里下完还留余量，所以按这路直播的码率算，4 倍为绿、2 倍为黄。
+  function toneOf(r) {
+    // FLV 测不出码率，借同一轮 HLS 片段算出的那个。
+    const need = r.needMbps || (test.meta && test.meta.live ? test.meta.requiredMbps : 0);
+    if (need > 0) {
+      return r.mbps >= need * 4 ? "good" : (r.mbps >= need * 2 ? "mid" : "bad");
+    }
     const base = Math.max(5, (test.meta && test.meta.requiredMbps) || 0);
-    return mbps >= base * 3 ? "good" : (mbps >= base * 1.3 ? "mid" : "bad");
+    return r.mbps >= base * 3 ? "good" : (r.mbps >= base * 1.3 ? "mid" : "bad");
   }
 
   function failText(r) {
@@ -1900,7 +2331,12 @@
       tone = "off";
       label = "已关闭";
       title = "不改写任何地址";
-      sub = "当前视频刷新后完全恢复原样";
+      sub = LIVE ? "直播用 B 站给的线路" : "当前视频刷新后完全恢复原样";
+    } else if (LIVE && config.pin && liveState.target && !liveState.target.exact) {
+      tone = "pin";
+      label = "已固定（同类线路）";
+      title = labelOf(liveState.target.line.host);
+      sub = liveState.target.line.host;
     } else if (config.pin) {
       tone = "pin";
       label = "已固定";
@@ -1909,6 +2345,11 @@
     }
     el.className = "status " + tone;
     const lines = h("div", { class: "st-lines" });
+    if (LIVE && liveState.lines.length) {
+      append(lines, h("div", {
+        text: "本直播间 " + liveState.lines.length + " 条线路" + (liveState.playing ? " · 正在用 " + labelOf(liveState.playing) : "")
+      }));
+    }
     if (config.enabled && s.hasVideo) {
       const parts = [];
       if (s.rewritten) {
@@ -1935,7 +2376,14 @@
     const warn = function (text) {
       append(el, h("div", { class: "st-warn" }, icon("warn"), h("span", { text })));
     };
-    if (config.enabled && config.pin) {
+    if (LIVE && config.enabled && config.pin && liveState.lines.length) {
+      if (!liveState.target) {
+        warn("这个直播间没有下发「" + labelOf(config.pin) + "」这一类线路，现在用的是 B 站默认线路。可以重新测速选一条。");
+      } else if (!liveState.target.exact) {
+        warn("这个直播间没有「" + shortHost(config.pin) + "」，已固定到同一类的「" + shortHost(liveState.target.line.host) + "」。");
+      }
+    }
+    if (config.enabled && config.pin && !LIVE) {
       if (s.pinBroken) {
         warn("所选线路连续请求失败，本页已临时回退 B 站原线路。刷新或重新选择后恢复固定。");
       } else if (s.pinFailures > 0) {
@@ -1970,14 +2418,41 @@
       info.textContent = test.current
         ? "正在测速 " + labelOf(test.current) + "（" + test.index + "/" + test.queue.length + "）· 样本：" + (test.meta ? test.meta.label : "")
         : "正在获取测速样本…";
+    } else if (test.meta && test.meta.live) {
+      info.textContent = "上次测速 " + ago(test.meta.at) + " · " + test.meta.label +
+        (test.meta.requiredMbps ? " · 这路直播约 " + fmt(test.meta.requiredMbps) + " Mbps" : "");
     } else if (test.meta) {
       info.textContent = "上次测速 " + ago(test.meta.at) + " · 样本：" + test.meta.label + " · 每条 " + test.meta.mb + " MB";
+    } else if (LIVE) {
+      info.textContent = liveState.lines.length
+        ? "点「全部测速」逐条拉取直播片段，按实测速度挑一条固定使用。换格式时会自动重新载入直播。"
+        : "进入一个正在直播的直播间后，这里会列出它下发的线路。";
     } else {
       info.textContent = "点「全部测速」逐条下载一段视频，按实测速度挑一条固定使用。测速时建议先暂停视频。";
     }
   }
 
+  // 直播：按格式分组，每组是这个直播间下发的那几台节点。
+  function liveGroups() {
+    const order = ["http_hls/fmp4", "http_hls/ts", "http_stream/flv"];
+    const byKind = {};
+    liveState.lines.forEach(function (l) {
+      (byKind[l.kind] = byKind[l.kind] || []).push({ host: l.host, name: shortHost(l.host), playing: l.host === liveState.playing });
+    });
+    const rank = function (k) { return order.indexOf(k) === -1 ? 99 : order.indexOf(k); };
+    const groups = Object.keys(byKind).sort(function (a, b) { return rank(a) - rank(b); }).map(function (k) {
+      return { id: k, title: Core.LIVE_KIND_NAMES[k] || k, items: byKind[k] };
+    });
+    if (config.pin && !liveLineOf(config.pin)) {
+      groups.push({ id: "other", title: "其他", items: [{ host: config.pin, name: shortHost(config.pin), missing: true }] });
+    }
+    return groups;
+  }
+
   function groupsOf() {
+    if (LIVE) {
+      return liveGroups();
+    }
     const issued = isPlayerPage() ? router.currentIssued() : [];
     const groups = [
       { id: "overseas", title: "海外", items: [] },
@@ -2011,7 +2486,9 @@
   }
 
   function rowOf(item, best, maxMbps) {
-    const sel = config.enabled && config.pin === item.host;
+    // 直播里按同类线路固定时，选中态标在实际用上的那台节点。
+    const standIn = LIVE && liveState.target && !liveState.target.exact && liveState.target.line.host === item.host;
+    const sel = config.enabled && (config.pin === item.host || standIn);
     const r = test.results[item.host];
     const live = test.live[item.host];
     const testing = test.current === item.host;
@@ -2027,7 +2504,7 @@
     } else if (!r.ok) {
       append(metric, [h("div", { class: "spd fail", text: failText(r) }), h("div", { class: "sub", text: ago(r.at) })]);
     } else {
-      const tone = toneOf(r.mbps);
+      const tone = toneOf(r);
       append(metric, [
         h("div", { class: "spd " + tone }, fmt(r.mbps), h("small", { text: " Mbps" })),
         h("div", { class: "sub", text: "首包 " + Math.round(r.ttfb) + " ms" }),
@@ -2041,7 +2518,16 @@
     if (item.issued) {
       chips.push(h("span", { class: "chip", text: "下发", title: "B 站给当前视频下发了这条线路" }));
     }
-    if (sel && router.status().unavailable) {
+    if (item.playing) {
+      chips.push(h("span", { class: "chip", text: "播放中" }));
+    }
+    if (standIn) {
+      chips.push(h("span", { class: "chip", text: "同类替代", title: "你固定的节点不在这个直播间，用的是同一类的这台" }));
+    }
+    if (item.missing) {
+      chips.push(h("span", { class: "chip warn", text: "本直播间没有" }));
+    }
+    if (!LIVE && sel && router.status().unavailable) {
       chips.push(h("span", { class: "chip warn", text: "本视频不可用" }));
     }
     return h("div", {
@@ -2054,7 +2540,7 @@
     h("span", { class: "radio" }),
     h("div", { class: "main" }, h("div", { class: "name" }, item.name, chips), h("div", { class: "host", text: item.host, title: item.host })),
     metric,
-    h("button", { class: "icon-btn", type: "button", title: "单独测速", "aria-label": "单独测速 " + item.host, "data-act": "test", "data-host": item.host, disabled: test.running }, icon("refresh")),
+    item.missing ? null : h("button", { class: "icon-btn", type: "button", title: "单独测速", "aria-label": "单独测速 " + item.host, "data-act": "test", "data-host": item.host, disabled: test.running }, icon("refresh")),
     item.removable ? h("button", { class: "icon-btn", type: "button", title: "移除", "aria-label": "移除 " + item.host, "data-act": "del", "data-host": item.host }, icon("del")) : null);
   }
 
@@ -2300,12 +2786,15 @@
     const settings = h("details", {},
       h("summary", {}, h("span", { text: "设置" }), icon("expand")),
       appearanceSection(),
-      settingSwitch("strict", "严格固定",
-        "备用地址也指向所选线路，播放器没法自己换线。关闭后，所选线路请求失败时允许临时回退 B 站原线路（只看失败，不看速度）。"),
-      settingSwitch("mcdnProxy", "MCDN 走官方代理", "极少数只有 MCDN 地址、换不了域名的视频，经 " + Core.DEFAULTS.proxyHost + " 转发。"),
+      settingSwitch("strict", "严格固定", LIVE
+        ? "只给播放器所选的这一台节点。关闭后，同一格式的另一台节点排在后面，播放器出错时可以换过去。"
+        : "备用地址也指向所选线路，播放器没法自己换线。关闭后，所选线路请求失败时允许临时回退 B 站原线路（只看失败，不看速度）。"),
       settingSwitch("p2pGuard", "阻止 P2P 上传", "禁用网页版的 P2P SDK 和 WebRTC，不再占用你的上行带宽。刷新后生效。", function () {
         toast("刷新页面后生效");
       }),
+      // 下面这些只对点播有意义；直播的线路和测速方式都由直播间决定。
+      LIVE ? null : [
+      settingSwitch("mcdnProxy", "MCDN 走官方代理", "极少数只有 MCDN 地址、换不了域名的视频，经 " + Core.DEFAULTS.proxyHost + " 转发。"),
       settingSeg("testMB", "每条线路下载量", "越大越准，耗时也越长", Core.TEST_SIZES.map(function (n) { return [n, n + " MB"]; })),
       settingSeg("sampleMode", "测速样本", "视频页用正在播的文件最能代表实际体验", [["auto", "当前视频"], ["fixed", "样本视频"]]),
       h("div", { class: "set" }, h("div", { class: "set-text" },
@@ -2315,7 +2804,7 @@
       h("div", { class: "set" }, h("div", { class: "set-text" },
         h("div", { class: "set-title", text: "添加自定义线路" }),
         h("div", { class: "set-note", text: "任何接受 UPOS 签名路径的域名，例如其它 upos-* 镜像或自建反代" }))),
-      h("div", { class: "inline" }, customInput, h("button", { class: "btn tonal small", type: "button", onclick: addCustom }, icon("add"), "添加")),
+      h("div", { class: "inline" }, customInput, h("button", { class: "btn tonal small", type: "button", onclick: addCustom }, icon("add"), "添加"))],
       h("div", { class: "actions" },
         h("button", {
           class: "btn outlined small",
@@ -2346,7 +2835,7 @@
         h("div", { class: "hd-icon" }, icon("speed")),
         h("div", { class: "hd-text" },
           h("div", { class: "title", id: "bcp-title", text: "CDN 线路" }),
-          h("div", { class: "subtitle", text: "测速后手动选择，选定后一直使用" })),
+          h("div", { class: "subtitle", text: (LIVE ? "直播间 · " : "") + "测速后手动选择，选定后一直使用" })),
         master.el),
       h("div", { class: "bd" },
         refs.status,
@@ -2470,7 +2959,9 @@
   function isImmersive() {
     const player = document.querySelector(".bpx-player-container");
     const mode = player && player.getAttribute("data-screen");
-    return mode === "web" || mode === "full" || !!document.fullscreenElement;
+    // 直播间的网页全屏给 body 加 player-full-win。
+    return mode === "web" || mode === "full" || !!document.fullscreenElement ||
+      !!(document.body && document.body.classList.contains("player-full-win"));
   }
 
   // 网页全屏 / 全屏时藏起来，鼠标移到按钮附近再出现。
@@ -2517,6 +3008,7 @@
     if (event.key === CONFIG_KEY) {
       config = loadConfig();
       router.resetPin();
+      refreshLiveTarget();
       scheduleRender();
     } else if (event.key === RESULTS_KEY && !test.running) {
       loadResults();
@@ -2540,7 +3032,11 @@
   patchJsonParse();
   patchFetch();
   patchXhr();
-  hookGlobal("__playinfo__");
+  if (LIVE) {
+    hookGlobal("__NEPTUNE_IS_MY_WAIFU__"); // 直播间首个 playurl 在 roomInitRes 里
+  } else {
+    hookGlobal("__playinfo__");
+  }
   installP2PGuard();
 
   if (document.readyState === "loading") {
